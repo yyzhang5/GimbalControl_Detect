@@ -27,6 +27,12 @@
 识别定位所需：
 
 ```bash
+pip install -r requirements.txt
+```
+
+或手动安装：
+
+```bash
 pip install opencv-python numpy onnxruntime matplotlib pyserial PyQt5
 ```
 
@@ -52,7 +58,8 @@ python Detect/Led_Detect.py    # 白灯检测
 | 配置项 | 说明 |
 |---|---|
 | `ENABLE_SERIAL` | 置 `True` 才会打开串口并下发坐标；单独测试识别定位时保持 `False` |
-| `OUTPUT_MODE` | `'640x480'` / `'256x256'` / `'128x128'`，决定显示画面、保存视频与坐标取值范围 |
+| `OUTPUT_MODE` | `'640x480'` / `'256x256'` / `'128x128'`，决定使用整帧还是整帧的中心区域，同时决定显示画面、保存视频与坐标取值范围 |
+| `DISPLAY_ZOOM` | 显示窗口放大倍数，`None` 表示按 640 像素宽自动取整数倍（128 → 5 倍） |
 | `input_source` | `'SDK'` 使用厂商相机；`'camera'` 或 `0` 使用本机摄像头；也可填视频文件路径 |
 | `max_frames` | 处理多少帧后自动退出，`None` 表示不限制 |
 
@@ -104,4 +111,5 @@ python Train/eval.py                 # 模型评估与批量测试
 - [`Markdown/README_TRAIN.md`](Markdown/README_TRAIN.md) — 数据集制作与模型训练
 - [`Markdown/README_CAMERA.md`](Markdown/README_CAMERA.md) — 相机驱动说明与设备参数调试
 - [`Markdown/README_TRACK.md`](Markdown/README_TRACK.md) — 识别定位程序的详细用法
+- [`Markdown/README_CENTER_ROI.md`](Markdown/README_CENTER_ROI.md) — 中心区域采集、显示放大、相机颜色与帧率说明
 

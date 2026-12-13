@@ -84,7 +84,8 @@ pip3 install torch torchvision
 ### 测试
 
 `Train/eval.py` 脚本用于测试模型，测试结果会保存在工程根目录的 `runs\detect` 文件夹中。
-![alt text](../runs/detect/val/val_batch0_labels.jpg)
+
+> 注：`runs/` 属于运行产物，已加入 `.gitignore` 不入库，需要图表请本地运行 `Train/eval.py` 重新生成。
 
 ## 使用
 

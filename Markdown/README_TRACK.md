@@ -26,8 +26,10 @@ python -m pip install numpy opencv-python onnxruntime matplotlib
 - 依赖按职责分目录：`Detect/Camera/`（相机 SDK 驱动、采集封装、参数调试工具）、`Detect/Communication/`（串口通信）、`Detect/Predict/`（Kalman 轨迹预测）。
   > 主程序靠 `sys.path` 引导导入这些子目录的模块；若重命名子文件夹，需同步修改主程序内的引导列表与 `.vscode/settings.json` 的 `python.analysis.extraPaths`。
 - 模型文件：例如 `yolo_CCDUAV_training/CCDUAV_detection/weights/best.onnx`（可替换为你自己的 ONNX 模型）。
-- 脚本顶部的 `ENABLE_SERIAL` 控制串口通信（置 `False` 可完全不使用串口）；`OUTPUT_MODE` 选择输出范围（`640x480` / `256x256` / `128x128`）。
+  > 优先使用按训练尺寸 320 导出的 `best_320.onnx`，推理量约为 640 模型的四分之一；缺失时程序会打印提示并回退到 `best.onnx`。导出命令：`python Train/export_onnx.py --imgsz 320`。
+- 脚本顶部的 `ENABLE_SERIAL` 控制串口通信（置 `False` 可完全不使用串口）；`OUTPUT_MODE` 选择使用整帧还是整帧的中心区域（`640x480` / `256x256` / `128x128`）。
   > `Detect/Led_Detect.py` 是白灯阈值检测版本，拥有相同的这两个开关。
+  > 中心区域裁剪规则、显示放大、相机颜色与帧率优化见 [`README_CENTER_ROI.md`](README_CENTER_ROI.md)。
 
 ## 如何设置输入源（几种方式）
 1) 在 `main()` 中设置（快速、直接）
@@ -67,7 +69,7 @@ python Detect\UAV_Detect.py
 ## 坐标输出位置
 - 运行结束后，识别定位得到的坐标数据与坐标曲线统一保存到工程根目录的 `result` 文件夹，两者共用同一个时间戳：`Data-YYYYMMDD_HHMMSS.csv` 与 `Data-YYYYMMDD_HHMMSS.png`。
 - 要更改保存位置或命名：编辑 `Detect/UAV_Detect.py` 中 `process_video()` 末尾的 `result_dir` 与 `timestamp` 相关语句。
-- `Detect/Led_Detect.py` 的输出同样写入 `result` 文件夹，文件名为 `coordinates_data.csv` 与 `coordinate_plot.png`。
+- `Detect/Led_Detect.py` 的输出同样写入 `result` 文件夹，命名规则与上面一致，也是同一时间戳的 `Data-YYYYMMDD_HHMMSS.csv` 与 `Data-YYYYMMDD_HHMMSS.png`。
 
 ## v输出保存位置与编码注意事项
 - 视频输出：若 `output_path` 被设置，脚本会创建 `cv2.VideoWriter` 并写入处理图像。视频编码器使用 `mp4v`（`.mp4`）。
@@ -84,6 +86,9 @@ python Detect\UAV_Detect.py
   - 若没有 GPU provider，ONNXRuntime 会回退到 CPU；若你期望使用 GPU，请安装与系统 CUDA/驱动匹配的 `onnxruntime-gpu`。
 - 性能与丢帧：
   - 通过调整 `frame_queue` 的 `maxsize`（在 `Detect/UAV_Detect.py` 中）可以控制队列深度与丢帧/延迟权衡：更大的队列能缓存更多帧（延迟增加），更小队列丢帧多但延迟小。
+  - 显示结果队列采用“只保留最新一帧”的策略，显示跟不上时不会反压阻塞推理线程；坐标记录与串口发送在推理线程内完成，不受影响。
+  - 帧率不足时先确认启动日志里的模型输入尺寸：640 输入约为 320 输入的 4 倍计算量。
+  - 无界面测量帧率时把 `SHOW_WINDOW` 置 `False`。
 
 ## 如何测试并调试（建议步骤）
 1. 使用本地短视频文件做快速回归：把 `input_source` 指向较短的视频，`max_frames` 设置为 200 以下，这样能快速看到完整输出文件与坐标文件。

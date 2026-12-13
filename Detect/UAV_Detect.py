@@ -29,7 +29,7 @@ import onnxruntime as ort
 import os
 from pathlib import Path
 import matplotlib.pyplot as plt
-from collections import defaultdict
+from collections import deque
 import time
 import threading
 import queue
@@ -41,22 +41,24 @@ try:
 except Exception:
     CameraCapture = None
 
+# 显示窗口工具（与 Led_Detect.py 共用）：把小尺寸画面按整数倍放大显示，并锁定宽高比
+from frame_view import create_zoom_window
+
 # 工程根目录（本脚本位于 Detect 子目录中，模型/视频/结果等路径统一以此为基准）
 # 切换到该目录后，脚本内所有相对路径的行为与之前"在工程根目录下运行"完全一致
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 os.chdir(PROJECT_ROOT)
 
 # 全局统计，用于在程序退出时打印最终平均 FPS（即便发生早期返回）
-_LAST_FRAME_COUNT = 0
-_LAST_PROCESSING_TIMES = []
+# 只保存聚合值，避免每帧复制整份耗时列表带来的固定开销
+_FRAME_STATS = {"frames": 0, "total": 0.0, "min": None, "max": None}
 
 def _print_exit_stats():
     try:
-        if _LAST_PROCESSING_TIMES:
-            total_processing_time = sum(_LAST_PROCESSING_TIMES)
-            avg_processing_time = total_processing_time / len(_LAST_PROCESSING_TIMES)
+        if _FRAME_STATS["frames"] > 0:
+            avg_processing_time = _FRAME_STATS["total"] / _FRAME_STATS["frames"]
             overall_fps = 1.0 / avg_processing_time if avg_processing_time > 0 else 0
-            print(f"\n最终统计 - 已处理帧数: {_LAST_FRAME_COUNT}, 平均每帧: {avg_processing_time*1000:.2f}ms, 平均帧率: {overall_fps:.2f} FPS")
+            print(f"\n最终统计 - 已处理帧数: {_FRAME_STATS['frames']}, 平均每帧: {avg_processing_time*1000:.2f}ms, 平均帧率: {overall_fps:.2f} FPS")
         else:
             print("\n最终统计: 未处理任何帧，无法计算平均帧率")
     except Exception as e:
@@ -65,7 +67,7 @@ def _print_exit_stats():
 atexit.register(_print_exit_stats)
 
 # 串口通信开关：False 时不初始化或发送串口数据
-ENABLE_SERIAL = False  # False
+ENABLE_SERIAL = False  # True
 
 # 相机出厂分辨率及输出模式
 CAM_FULL_WIDTH = 640
@@ -85,9 +87,68 @@ OUT_WIDTH, OUT_HEIGHT = _MODE_SIZES[OUTPUT_MODE]
 CENTER_U = OUT_WIDTH // 2
 CENTER_V = OUT_HEIGHT // 2
 
+# 单目标识别定位：每帧只保留置信度最高的目标个数
+MAX_TARGETS = 1
+
+# 中心输出区域左上角在整帧中的偏移（640x480 模式为 0,0）
+# 视频源与相机源统一使用该区域，保证两种输入下的坐标含义一致
+ROI_LEFT = (CAM_FULL_WIDTH - OUT_WIDTH) // 2
+ROI_TOP = (CAM_FULL_HEIGHT - OUT_HEIGHT) // 2
+
+# ---------- 界面自适应（随输出模式自动缩放，避免小图上文字占满画面） ----------
+UI_SCALE = OUT_WIDTH / float(CAM_FULL_WIDTH)   # 640->1.0, 256->0.4, 128->0.2
+FONT_SCALE = max(0.25, 0.5 * UI_SCALE)         # 检测标注字号
+INFO_SCALE = max(0.3, 1.0 * UI_SCALE)          # 帧号 / 帧率字号
+LINE_THICK = max(1, int(round(2 * UI_SCALE)))  # 线宽
+DOT_RADIUS = max(2, int(round(5 * UI_SCALE)))  # 中心点半径
+TEXT_PAD = max(1, int(round(6 * UI_SCALE)))    # 标签内边距
+
+# ---------- 显示窗口 ----------
+# None 表示按 640 像素宽自动取整数倍（128->5 倍，256->2 倍，640->1 倍）
+# 放大只影响显示窗口，不改变坐标与保存的视频尺寸；窗口可自由拖动缩放且保持宽高比
+DISPLAY_ZOOM = None
+# False 表示不创建窗口，便于无界面测量帧率
+SHOW_WINDOW = True
+
+# ---------- 相机参数（仅 input_source='SDK' 时生效） ----------
+# 目标采集帧率：相机会被限制到该值；实际达不到时程序会打印提示
+SDK_TARGET_FPS = 100
+# 像素格式：'BGR8' 让相机直接输出 BGR，颜色由相机自身处理；
+# 不支持时自动保留原格式，由 SDK 转换兜底。也可填 'RGB8' / 'YUV422' / 'keep'
+SDK_PIXEL_FORMAT = 'BGR8'
+# 白平衡：'keep' 保持相机现有设置；'once' 自动计算一次后固定；'continuous' 持续自动。
+# 蓝天为主的画面不建议持续自动白平衡，否则会被拉成灰白
+SDK_WB_MODE = 'keep'
+# 固定曝光时间（微秒）；None 表示不改动相机的曝光设置
+SDK_EXPOSURE_US = None
+# 连续多少秒取不到帧就重启采集流。USB 传输偶发中断时，重启可以把画面救回来，
+# 避免程序停在最后一帧、看起来像卡死
+SDK_STREAM_RESTART_SECONDS = 2.0
+# 显示侧：多少秒没有新的检测结果就打印一次提示，说明程序还活着但没拿到新帧
+STALL_WARNING_SECONDS = 5.0
+
+# OpenCV 自身线程数。推理已占满 CPU，交给它单线程可减少线程争抢
+CV_NUM_THREADS = 1
+if CV_NUM_THREADS > 0:
+    cv2.setNumThreads(CV_NUM_THREADS)
+
 
 def crop_to_output(frame):
-    """从图像中心裁剪当前输出模式对应的区域。"""
+    """
+    从图像中心裁剪当前输出模式对应的区域。
+
+    参数:
+        frame (numpy.ndarray): 原始帧，形状为 (高, 宽, 3)。
+
+    返回:
+        numpy.ndarray: 尺寸为 OUT_HEIGHT x OUT_WIDTH 的中心区域；
+        原帧尺寸已与输出尺寸一致时原样返回。
+
+    说明:
+        左上角偏移为 x0=floor((W-W_out)/2)、y0=floor((H-H_out)/2)，
+        其中 W、H 为原帧宽高，W_out、H_out 为输出模式宽高，floor 表示向下取整。
+        原帧小于输出尺寸时偏移取 0。
+    """
     height, width = frame.shape[:2]
     if width == OUT_WIDTH and height == OUT_HEIGHT:
         return frame
@@ -116,10 +177,19 @@ class YOLOv8_ONNX_Detector:
         self.debug = debug
         
         # 加载ONNX模型
-        self.session = ort.InferenceSession(
-            model_path,
-            providers=['CUDAExecutionProvider', 'CPUExecutionProvider']
-        )
+        # 只使用当前环境真实可用的加速后端，避免"指定 CUDA 却静默回退到 CPU"
+        available_providers = ort.get_available_providers()
+        providers = [name for name in ('TensorrtExecutionProvider', 'CUDAExecutionProvider')
+                     if name in available_providers]
+        providers.append('CPUExecutionProvider')
+
+        session_options = ort.SessionOptions()
+        # 开启全部图优化，并让单个推理请求只使用一个算子并行域，减少线程调度开销
+        session_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        session_options.inter_op_num_threads = 1
+
+        self.session = ort.InferenceSession(model_path, sess_options=session_options, providers=providers)
+        self.providers = self.session.get_providers()
         
         # 获取模型输入输出信息
         self.input_name = self.session.get_inputs()[0].name
@@ -129,34 +199,43 @@ class YOLOv8_ONNX_Detector:
         self.input_shape = self.session.get_inputs()[0].shape
         self.input_height = self.input_shape[2]
         self.input_width = self.input_shape[3]
-        
+
+        if not isinstance(self.input_height, int) or not isinstance(self.input_width, int):
+            raise ValueError(f"模型输入尺寸不是固定值：{self.input_shape}，请按固定尺寸重新导出 ONNX")
+
+        print(f"[模型] {model_path}")
+        print(f"[模型] 输入尺寸: {self.input_width}x{self.input_height}，推理后端: {', '.join(self.providers)}")
     
     def preprocess(self, image):
         """
-        预处理图像
+        预处理图像：缩放、BGR 转 RGB、归一化到 [0,1]、转成 NCHW 并增加批次维度。
+
+        参数:
+            image (numpy.ndarray): 形状为 (H, W, 3) 的 BGR 图像。
+
+        返回:
+            numpy.ndarray: 形状为 (1, 3, 输入高, 输入宽) 的 float32 张量。
+
+        说明:
+            使用 blobFromImage 在当前图像上一次性完成缩放、通道交换与归一化，
+            比逐步 resize / cvtColor / astype / transpose 少若干次整图拷贝。
         """
         if self.debug:
             print(f"原始图像形状: {image.shape}")
-        
-        # 调整图像大小
-        img = cv2.resize(image, (self.input_width, self.input_height))
-        
-        # 转换颜色空间 BGR to RGB
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        
-        # 归一化到[0,1]
-        img = img.astype(np.float32) / 255.0
-        
-        # 转换为CHW格式
-        img = img.transpose(2, 0, 1)
-        
-        # 添加批次维度
-        img = np.expand_dims(img, axis=0)
-        
+
+        blob = cv2.dnn.blobFromImage(
+            image,
+            scalefactor=1.0 / 255.0,
+            size=(self.input_width, self.input_height),
+            mean=None,
+            swapRB=True,
+            crop=False,
+        )
+
         if self.debug:
-            print(f"预处理后图像形状: {img.shape}")
-        
-        return img
+            print(f"预处理后图像形状: {blob.shape}")
+
+        return blob
     
     def postprocess(self, outputs, original_shape):
         """
@@ -386,7 +465,12 @@ class YOLOv8_ONNX_Detector:
             
             # 后处理
             detections = self.postprocess(outputs, image.shape)
-            
+
+            # 单目标识别定位：每帧只保留置信度最高的一个目标，
+            # 避免同一帧出现多个框时坐标在多个目标之间来回跳动。
+            if len(detections) > 1:
+                detections = sorted(detections, key=lambda item: item[4], reverse=True)[:MAX_TARGETS]
+
             if self.debug:
                 print(f"检测到的目标数量: {len(detections)}")
             
@@ -398,7 +482,20 @@ class YOLOv8_ONNX_Detector:
     
     def draw_detections(self, image, detections, class_names=None, frame_info=None):
         """
-        在图像上绘制检测结果和坐标信息
+        在图像上绘制检测框、中心点、置信度与帧信息。
+
+        参数:
+            image (numpy.ndarray): 原始 BGR 图像。
+            detections (list): 每个元素为 (x1, y1, x2, y2, 置信度, 类别号)。
+            class_names (list | None): 类别名称表；为空时使用 "Class 编号"。
+            frame_info (dict | None): 帧信息，支持键 'frame_count'（帧序号）与 'fps'（滑动平均帧率）。
+
+        返回:
+            tuple: (绘制后的图像, 带中心坐标的检测列表)，后者每个元素在原有六项后追加 (u, v)。
+
+        说明:
+            字号、线宽、中心点半径与文字位置都随输出模式缩放（UI_SCALE），
+            这样 128x128 的小画面放大显示时，标注不会占满整个画面。
         """
         image_copy = image.copy()
         
@@ -414,10 +511,10 @@ class YOLOv8_ONNX_Detector:
             center_v = (y1 + y2) // 2
             
             # 绘制边界框
-            cv2.rectangle(image_copy, (x1, y1), (x2, y2), (0, 255, 0), 2)
+            cv2.rectangle(image_copy, (x1, y1), (x2, y2), (0, 255, 0), LINE_THICK)
             
             # 绘制中心点
-            cv2.circle(image_copy, (center_u, center_v), 5, (0, 0, 255), -1)
+            cv2.circle(image_copy, (center_u, center_v), DOT_RADIUS, (0, 0, 255), -1)
             
             # 准备标签文本
             if class_names and class_id < len(class_names):
@@ -425,17 +522,21 @@ class YOLOv8_ONNX_Detector:
             else:
                 label = f"Class {class_id}: {confidence:.2f}"
             
-            # 坐标信息文本
-            coord_text = f"({center_u}, {center_v})"
+            # 坐标信息文本（按需求注释：不再在画面上显示目标坐标）
+            # coord_text = f"({center_u}, {center_v})"
             
-            # 绘制标签背景
+            # 绘制标签背景：只覆盖标签一行文字（坐标文字已注释，不再占第二行）
             (text_width, text_height), baseline = cv2.getTextSize(
-                label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1
+                label, cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE, LINE_THICK
             )
+            box_width = text_width
+            line_height = text_height + baseline
+            # 标签整体右移会让文字超出画面右边界，这里把标签水平位置收进画面内
+            label_x = min(max(0, x1), max(0, OUT_WIDTH - box_width - 1))
             cv2.rectangle(
                 image_copy,
-                (x1, y1 - text_height - baseline - 20),
-                (x1 + text_width, y1),
+                (label_x, y1 - line_height - TEXT_PAD),
+                (label_x + box_width, y1),
                 (0, 255, 0),
                 -1
             )
@@ -444,28 +545,56 @@ class YOLOv8_ONNX_Detector:
             cv2.putText(
                 image_copy,
                 label,
-                (x1, y1 - baseline - 10),
+                (label_x, y1 - TEXT_PAD // 2),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
+                FONT_SCALE,
                 (0, 0, 0),
-                1
+                LINE_THICK
             )
             
-            # 绘制坐标文字
-            cv2.putText(
-                image_copy,
-                coord_text,
-                (x1, y1 - baseline + 5),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
-                (255, 255, 255),
-                1
-            )
+            # ===== 按需求注释：不再实时显示识别定位到的目标坐标 (u, v) =====
+            # cv2.putText(
+            #     image_copy,
+            #     coord_text,
+            #     (label_x, y1 - TEXT_PAD // 2),
+            #     cv2.FONT_HERSHEY_SIMPLEX,
+            #     FONT_SCALE,
+            #     (255, 255, 255),
+            #     LINE_THICK
+            # )
         
-        # 在图像左上角显示帧信息
+        # 在图像左上角显示帧信息与帧率
         if frame_info:
+            text_x = max(4, int(round(10 * UI_SCALE)))
+            info_y = max(12, int(round(30 * UI_SCALE)))
+            fps_y = max(24, int(round(70 * UI_SCALE)))
             info_text = f"Frame: {frame_info['frame_count']}, Detections: {len(detections)}"
-            cv2.putText(image_copy, info_text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+            fps_text = f"FPS: {frame_info['fps']:.2f}" if frame_info.get('fps') is not None else None
+
+            # 字号自适应：128x128 下按固定字号会把文字排到画面外，
+            # 这里按实际文字宽度等比缩小，保证整行文字完整显示
+            available_width = max(1, OUT_WIDTH - 2 * text_x)
+            text_scale = INFO_SCALE
+            for text in (info_text, fps_text):
+                if not text:
+                    continue
+                (width_px, _), _ = cv2.getTextSize(
+                    text, cv2.FONT_HERSHEY_SIMPLEX, INFO_SCALE, LINE_THICK
+                )
+                if width_px > available_width:
+                    text_scale = min(text_scale, INFO_SCALE * available_width / width_px)
+            text_scale = max(0.15, text_scale)
+
+            # 先画黑色描边再画彩色文字：检测标签也是绿色，文字压上去会看不清
+            cv2.putText(image_copy, info_text, (text_x, info_y), cv2.FONT_HERSHEY_SIMPLEX,
+                        text_scale, (0, 0, 0), LINE_THICK + 2)
+            cv2.putText(image_copy, info_text, (text_x, info_y), cv2.FONT_HERSHEY_SIMPLEX,
+                        text_scale, (255, 255, 255), LINE_THICK)
+            if fps_text:
+                cv2.putText(image_copy, fps_text, (text_x, fps_y), cv2.FONT_HERSHEY_SIMPLEX,
+                            text_scale, (0, 0, 0), LINE_THICK + 2)
+                cv2.putText(image_copy, fps_text, (text_x, fps_y), cv2.FONT_HERSHEY_SIMPLEX,
+                            text_scale, (0, 255, 0), LINE_THICK)
         
         return image_copy, [(x1, y1, x2, y2, conf, cls_id, (x1+x2)//2, (y1+y2)//2) for x1, y1, x2, y2, conf, cls_id in detections]
 
@@ -585,6 +714,17 @@ def process_video(input_source, model_path, output_path=None, conf_threshold=0.1
             print("错误: 打开 SDK 设备失败")
             return
         cam.set_continuous_mode()
+        # 按 OUTPUT_MODE 配置相机：中心 ROI、像素格式、采集帧率、曝光。
+        # 配置失败会打印原因并回退，此时仍由软件中心裁剪保证只使用中心区域。
+        sdk_roi_ready = cam.apply_stream_config(
+            out_width=OUT_WIDTH,
+            out_height=OUT_HEIGHT,
+            target_fps=SDK_TARGET_FPS,
+            pixel_format=SDK_PIXEL_FORMAT,
+            exposure_us=SDK_EXPOSURE_US,
+            full_width=CAM_FULL_WIDTH,
+            full_height=CAM_FULL_HEIGHT,
+        )
         # 不使用 CameraOperation.Start_grabbing()（该方法会启动显示线程并消耗帧）
         # 直接调用底层 SDK 的 StartGrabbing，然后使用 CameraCapture.get_frame() 拉取帧
         try:
@@ -599,6 +739,9 @@ def process_video(input_source, model_path, output_path=None, conf_threshold=0.1
         time.sleep(0.1)
         # 标记为正在采集（但不启动显示线程）
         cam.is_grabbing = True
+        # 白平衡与帧率只有在采集启动后才会生效或可读
+        cam.apply_white_balance(SDK_WB_MODE)
+        cam.report_frame_rate(SDK_TARGET_FPS)
         is_sdk = True
         is_camera = True
         cap = cam
@@ -660,8 +803,24 @@ def process_video(input_source, model_path, output_path=None, conf_threshold=0.1
             except Exception:
                 pass
             return
+        raw_height, raw_width = first_frame.shape[:2]
         first_frame = crop_to_output(first_frame)
         height, width = first_frame.shape[:2]
+        print(f"[相机] 首帧亮度：均值 {first_frame.mean():.1f}，最大值 {first_frame.max()}"
+              f"（接近 0 说明画面没有进光，例如镜头被遮挡或环境过暗）")
+        if not sdk_roi_ready:
+            print("       相机无法设置到期望的中心区域，也无法确认它正在输出整帧，程序停止。")
+            cap.stop_streaming()
+            cap.close_device()
+            return
+        if (width, height) != (OUT_WIDTH, OUT_HEIGHT):
+            print(f"[相机] 错误：相机实际输出 {raw_width}x{raw_height}，无法得到 {OUT_WIDTH}x{OUT_HEIGHT}。")
+            print("       请确认 MVS 中的 Width/Height/OffsetX/OffsetY，"
+                  "或把 OUTPUT_MODE 改为与相机输出一致的尺寸。")
+            print("       程序停止，避免显示视场与坐标范围不一致。")
+            cap.stop_streaming()
+            cap.close_device()
+            return
         total_frames = -1
         # 将 first_frame 放回处理循环：我们会先处理该帧
         # SDK 调试计数器
@@ -679,6 +838,26 @@ def process_video(input_source, model_path, output_path=None, conf_threshold=0.1
         height = min(OUT_HEIGHT, src_height)
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if not is_camera else -1
 
+    # 打印输入源与裁剪区域，便于每次运行都能确认"中心区域"确实生效
+    print("输入源信息:")
+    if is_sdk:
+        print("  源: 相机 SDK 实时流")
+        if sdk_roi_ready:
+            print(f"  中心区域: 由相机 ROI 直接输出或整帧后软件裁剪（相机输出 {raw_width}x{raw_height}）")
+        else:
+            print(f"  中心区域: 未能确定（相机输出 {raw_width}x{raw_height}）")
+    elif is_camera:
+        print(f"  源: 摄像头 (OpenCV)，FPS 属性: {fps}")
+        print(f"  中心区域: left={max(0, (src_width - OUT_WIDTH) // 2)}, "
+              f"top={max(0, (src_height - OUT_HEIGHT) // 2)}，尺寸={OUT_WIDTH}x{OUT_HEIGHT}")
+    else:
+        print(f"  源: 视频文件，FPS: {fps}，总帧数: {total_frames}，原始分辨率: {src_width}x{src_height}")
+        if (src_width, src_height) != (CAM_FULL_WIDTH, CAM_FULL_HEIGHT):
+            print(f"  提示: 视频分辨率与相机整帧 {CAM_FULL_WIDTH}x{CAM_FULL_HEIGHT} 不同，仍按实际分辨率取中心区域")
+        print(f"  中心区域: left={max(0, (src_width - OUT_WIDTH) // 2)}, "
+              f"top={max(0, (src_height - OUT_HEIGHT) // 2)}，尺寸={OUT_WIDTH}x{OUT_HEIGHT}")
+    print(f"  输出模式: {OUTPUT_MODE}，坐标范围: u=0~{OUT_WIDTH - 1}, v=0~{OUT_HEIGHT - 1}")
+
     # 初始化视频写入器（如果指定了输出路径）
     video_writer = None
     if output_path:
@@ -689,14 +868,18 @@ def process_video(input_source, model_path, output_path=None, conf_threshold=0.1
     
     frame_count = 0
     total_detections = 0
-    processing_times = []  # 用于存储每帧处理时间
+    processing_times = []  # 用于统计每帧耗时
     # 线程与队列：采集线程 -> 推理线程 -> 主线程显示
     frame_queue = queue.Queue(maxsize=4)
-    result_queue = queue.Queue(maxsize=4)
+    # 显示只需要最新一帧，队列越短延迟越低
+    result_queue = queue.Queue(maxsize=2)
     stop_event = threading.Event()
+    clock_start = time.perf_counter()
 
     def read_frame_loop():
         nonlocal sdk_frame_ok, sdk_frame_fail, frame_count
+        # 最近一次成功取帧的时刻，用于判断采集流是否中断
+        last_frame_time = time.perf_counter()
         # 如果我们在之前从 SDK 获取了 first_frame，把它先放入队列
         if is_sdk and 'first_frame' in locals() and first_frame is not None:
             try:
@@ -718,8 +901,20 @@ def process_video(input_source, model_path, output_path=None, conf_threshold=0.1
                     ok = frame is not None
                     if ok:
                         sdk_frame_ok += 1
+                        last_frame_time = time.perf_counter()
                     else:
                         sdk_frame_fail += 1
+                        now = time.perf_counter()
+                        # 连续一段时间没有出图就尝试重启采集流，避免界面停在最后一帧
+                        if now - last_frame_time >= SDK_STREAM_RESTART_SECONDS:
+                            print(f"[相机] 已 {now - last_frame_time:.1f}s 未取到帧（累计失败 {sdk_frame_fail} 次），"
+                                  f"尝试重启采集流")
+                            if cap.restart_streaming() == 0:
+                                print("[相机] 采集流已重启")
+                            else:
+                                print(f"[相机] 采集流重启失败：返回码 {hex(cap.last_error) if cap.last_error else '未知'}")
+                                time.sleep(0.5)
+                            last_frame_time = time.perf_counter()
                         time.sleep(0.005)
                         continue
                     frame = crop_to_output(frame)
@@ -733,16 +928,16 @@ def process_video(input_source, model_path, output_path=None, conf_threshold=0.1
                     frame = crop_to_output(frame)
 
                 try:
+                    # 阻塞等待空位：本地视频因此不会丢帧，CSV 帧号与源视频一一对应
                     frame_queue.put(frame, timeout=0.2)
                 except queue.Full:
-                    # 队列已满，丢弃帧以保持实时性
                     pass
             except Exception:
                 time.sleep(0.01)
 
     def infer_loop():
         nonlocal frame_count, total_detections
-        global _LAST_FRAME_COUNT, _LAST_PROCESSING_TIMES
+        fps_stamps = deque()  # 最近 1 秒内完成推理的时刻，用于计算滑动平均帧率
         while not stop_event.is_set():
             try:
                 frame = frame_queue.get(timeout=0.5)
@@ -750,32 +945,35 @@ def process_video(input_source, model_path, output_path=None, conf_threshold=0.1
                 continue
 
             frame_count += 1
-            # 如果指定了最大帧数，达到后停止整个流程
-            if isinstance(max_frames, int) and max_frames > 0 and frame_count >= max_frames:
-                if debug:
-                    print(f"infer_loop: 达到最大帧数 {max_frames}，停止采集")
-                stop_event.set()
-                break
-            start_time = time.time()
+            start_time = time.perf_counter()
             try:
                 detections = detector.detect(frame)
             except Exception as e:
                 if debug:
                     print(f"推理错误: {e}")
                 detections = []
-
-            total_detections += len(detections)
-            end_time = time.time()
-            processing_time = end_time - start_time
+            processing_time = time.perf_counter() - start_time
             processing_times.append(processing_time)
-            # 同步到模块级全局统计，供程序退出时打印
-            try:
-                _LAST_FRAME_COUNT = frame_count
-                _LAST_PROCESSING_TIMES = processing_times.copy()
-            except Exception:
-                pass
+            total_detections += len(detections)
 
-            frame_info = {'frame_count': frame_count}
+            # 以 O(1) 方式更新全局聚合统计，供程序退出时打印
+            _FRAME_STATS["frames"] += 1
+            _FRAME_STATS["total"] += processing_time
+            if _FRAME_STATS["min"] is None or processing_time < _FRAME_STATS["min"]:
+                _FRAME_STATS["min"] = processing_time
+            if _FRAME_STATS["max"] is None or processing_time > _FRAME_STATS["max"]:
+                _FRAME_STATS["max"] = processing_time
+
+            # 滑动窗口帧率：统计最近 1 秒内完成的帧数，显示值稳定不跳动
+            now = time.perf_counter()
+            fps_stamps.append(now)
+            while len(fps_stamps) > 1 and now - fps_stamps[0] > 1.0:
+                fps_stamps.popleft()
+            current_fps = 0.0
+            if len(fps_stamps) > 1:
+                current_fps = (len(fps_stamps) - 1) / (fps_stamps[-1] - fps_stamps[0])
+
+            frame_info = {'frame_count': frame_count, 'fps': current_fps}
             try:
                 result_frame, detections_with_coords = detector.draw_detections(frame, detections, frame_info=frame_info)
             except Exception as e:
@@ -784,23 +982,34 @@ def process_video(input_source, model_path, output_path=None, conf_threshold=0.1
                 result_frame = frame.copy()
                 detections_with_coords = []
 
-            # 记录坐标
+            # 记录坐标，并在检测到目标时通过串口下发第一个目标的坐标
             if detections_with_coords:
                 coord_tracker.add_coordinates(frame_count, detections_with_coords)
                 center_u = detections_with_coords[0][6]
                 center_v = detections_with_coords[0][7]
-                print(f"({center_u}, {center_v})", flush=True)
-
-            # ! 调用串口发送函数，发送目标坐标（u，v），及控制字control;
-            # 通过串口发送第一个检测目标的坐标
-                if serial_port and serial_port.is_open and len(detections_with_coords) > 0:
-                    # 发送坐标数据，控制字设为1（可根据需要调整）
+                if serial_port and serial_port.is_open:
                     sci_write(serial_port, center_u, center_v, 1)
 
+            # 只保留最新结果：显示跟不上时丢弃旧结果，避免反压阻塞推理线程
+            result = (result_frame, detections_with_coords, processing_time)
             try:
-                result_queue.put((result_frame, detections_with_coords, processing_time), timeout=0.5)
+                result_queue.put_nowait(result)
             except queue.Full:
-                pass
+                try:
+                    result_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    result_queue.put_nowait(result)
+                except queue.Full:
+                    pass
+
+            # 处理完当前帧后再判断是否达到最大帧数，保证实际处理帧数与 max_frames 一致
+            if isinstance(max_frames, int) and max_frames > 0 and frame_count >= max_frames:
+                if debug:
+                    print(f"infer_loop: 达到最大帧数 {max_frames}，停止采集")
+                stop_event.set()
+                break
 
     # 启动线程
     reader_thread = threading.Thread(target=read_frame_loop, daemon=True)
@@ -808,31 +1017,41 @@ def process_video(input_source, model_path, output_path=None, conf_threshold=0.1
     reader_thread.start()
     infer_thread.start()
 
+    # 显示窗口：按输出模式整倍放大，并保持宽高比（放大不改变坐标与保存的视频尺寸）
+    window_name = 'YOLOv8 Detection'
+    if SHOW_WINDOW:
+        create_zoom_window(window_name, width, height, DISPLAY_ZOOM)
+
     last_result = None
+    last_result_time = time.perf_counter()
     try:
         while not stop_event.is_set():
+            received = False
             try:
-                result_frame, detections_with_coords, processing_time = result_queue.get(timeout=0.5)
-                last_result = (result_frame, detections_with_coords, processing_time)
+                last_result = result_queue.get(timeout=0.2)
+                received = True
+                last_result_time = time.perf_counter()
             except queue.Empty:
-                pass
+                # 长时间没有新结果时给出可见提示，避免界面停在最后一帧却看不出原因
+                silent = time.perf_counter() - last_result_time
+                if silent >= STALL_WARNING_SECONDS:
+                    print(f"[显示] 已 {silent:.0f}s 没有新的检测结果（处理帧号停在 {frame_count}），"
+                          f"程序仍在运行，请查看上方相机日志")
+                    last_result_time = time.perf_counter()
 
-            if last_result is not None:
-                result_frame, detections_with_coords, processing_time = last_result
-                current_fps = 1.0 / processing_time if processing_time > 0 else 0
-                fps_text = f"FPS: {current_fps:.2f}"
-                cv2.putText(result_frame, fps_text, (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-                cv2.imshow('YOLOv8 Detection', result_frame)
-                if video_writer:
-                    video_writer.write(result_frame)
+            if SHOW_WINDOW:
+                if last_result is not None:
+                    cv2.imshow(window_name, last_result[0])
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord('q'):
+                    stop_event.set()
+                    break
             else:
-                # 没有结果时短暂等待
-                time.sleep(0.01)
+                time.sleep(0.001)
 
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord('q'):
-                stop_event.set()
-                break
+            # 只在拿到新结果时写视频，避免同一帧被重复写入
+            if video_writer and received and last_result is not None:
+                video_writer.write(last_result[0])
 
             # 如果指定 max_frames 并且已达到，主动退出
             if isinstance(max_frames, int) and max_frames > 0 and frame_count >= max_frames:
@@ -845,8 +1064,8 @@ def process_video(input_source, model_path, output_path=None, conf_threshold=0.1
         stop_event.set()
         reader_thread.join(timeout=1)
         infer_thread.join(timeout=1)
-        
-    
+        clock_elapsed = time.perf_counter() - clock_start
+
     # 计算总体统计信息
     if processing_times:
         total_processing_time = sum(processing_times)
@@ -863,13 +1082,12 @@ def process_video(input_source, model_path, output_path=None, conf_threshold=0.1
         print(f"  最小处理时间: {min_processing_time*1000:.2f}ms (对应最高帧率 {max_fps:.2f} FPS)")
         print(f"  最大处理时间: {max_processing_time*1000:.2f}ms (对应最低帧率 {min_fps:.2f} FPS)")
         print(f"  平均帧率: {overall_fps:.2f} FPS")
-    
+        print(f"  端到端帧率: {frame_count / clock_elapsed:.2f} FPS"
+              f"（{frame_count} 帧 / {clock_elapsed:.2f}s，含采集与显示）")
+    else:
+        print(f"\n未处理任何帧，总耗时 {clock_elapsed:.2f}s")
 
-# ! 关闭串口
-    stop_event.set()
-    reader_thread.join(timeout=1)
-    infer_thread.join(timeout=1)
-    #  关闭串口连接
+    # 关闭串口连接
     if serial_port:
         try:
             serial_port.close()
@@ -881,10 +1099,13 @@ def process_video(input_source, model_path, output_path=None, conf_threshold=0.1
     # 释放资源
     if is_sdk:
         try:
-            cap.stop_grabbing()
+            # 必须直接停止底层采集，否则相机会保持出图状态，下次启动可能取不到帧
+            stop_ret = cap.stop_streaming()
+            if stop_ret != 0:
+                print(f"[相机] 停止采集返回码: {hex(stop_ret)}")
             cap.close_device()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[相机] 释放相机时出错: {e}")
     else:
         cap.release()
     if video_writer:
@@ -912,16 +1133,22 @@ def main():
     主函数
     """
     # 设置路径 / 输入源
-    model_path ="yolo_CCDUAV_training/CCDUAV_detection/weights/best.onnx"
+    # 优先使用按训练尺寸 320 导出的模型：输入像素数为 640 模型的四分之一，帧率约提升三倍。
+    # 若文件不存在则回退到 640 模型，并提示导出方法。
+    model_path = "yolo_CCDUAV_training/CCDUAV_detection/weights/best_320.onnx"
+    fallback_model_path = "yolo_CCDUAV_training/CCDUAV_detection/weights/best.onnx"
+    if not os.path.exists(model_path):
+        print(f"提示: 未找到 320 输入模型 {model_path}，回退到 {fallback_model_path}（帧率会明显降低）")
+        print("      如需生成 320 模型，请执行: python Train/export_onnx.py --imgsz 320")
+        model_path = fallback_model_path
 
-    
     # # 将输入源改为摄像头（0），也可以改为视频文件路径字符串
-    input_source ='SDK'  # 使用内置摄像头，或 'camera', 或 视频文件路径   'SDK'为相机实时采集 0为电脑摄像头
+    # input_source ='SDK'  # 使用内置摄像头，或 'camera', 或 视频文件路径   'SDK'为相机实时采集 0为电脑摄像头
     output_path = None  # 实时显示时通常不需要保存输出，如果需要可设置为文件路径（r"D:...videos\Track.mp4"）； None表示不保存
 
     # # # ######输入源 改为本地视频文件#####
-    # input_source = r"D:\Bit study\Visual\CCD_Detect\videos\V1.mp4"  # 使用内置摄像头，或 'camera'，或 视频文件路径   'SDK'为相机实时采集 0为电脑摄像头
-    # output_path =  r"D:\Bit study\Visual\CCD_Detect\videos\UAV_CCD2.mp4"  # 实时显示时通常不需要保存输出，如果需要可设置为文件路径
+    input_source = r"D:\Bit study\Visual\CCD_Detect\videos\UAV.mp4"  # 使用内置摄像头，或 'camera'，或 视频文件路径   'SDK'为相机实时采集 0为电脑摄像头
+    # output_path =  r"D:\Bit study\Visual\CCD_Detect\videos\UAVSHIYAN.mp4"  # 实时显示时通常不需要保存输出，如果需要可设置为文件路径
     
     # 检查模型文件是否存在
     if not os.path.exists(model_path):
@@ -929,7 +1156,7 @@ def main():
         return
     
     # 在这里设置最大处理帧数（若为 None 则不限制）
-    max_frames = 1000  # 例如设置为 500 表示处理 500 帧后退出：max_frames = None 表示无限制
+    max_frames = None  # 例如设置为 500 表示处理 500 帧后退出：max_frames = None 表示无限制
         # 处理输入源（摄像头或视频文件）
     process_video(
         input_source=input_source,

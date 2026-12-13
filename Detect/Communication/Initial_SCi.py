@@ -14,7 +14,7 @@ _PARITY_NAME = {
     serial.PARITY_SPACE: 'Space校验',
 }
 
-def initialize_serial_port(port='COM6', baudrate=115200, timeout=1,
+def initialize_serial_port(port='COM5', baudrate=115200, timeout=1,
                            bytesize=serial.EIGHTBITS,
                            parity=serial.PARITY_EVEN,
                            stopbits=serial.STOPBITS_ONE):

@@ -41,10 +41,19 @@ videos/
 sampled_images/
 # Train/lebelme2YOLOlabel.py 依据 CCD_Images/ 生成的数据集
 CCD_UAVdataset/
+# 论文测量产出：Paper_Detect/tools/measure_yolo_chain.py 可重跑生成
+Paper_Detect/data/
+Paper_Detect/figures/
+# （Paper_Detect/result/ 由下方的 result/ 规则一并覆盖）
+# 仅用于出论文数据的分析脚本，不属于最终工程
+Paper_Detect/tools/
 
 # ---------- 预训练权重（可从 Ultralytics 重新下载） ----------
 # 下载地址见 Markdown/README_TRAIN.md；Train/train.py 使用 model/yolo11n.pt
 model/
+# Train/export_onnx.py 导出的推理模型，属可再生成产物
+*.onnx
+*.onnx.bak
 
 # ---------- 训练实验输出（每次训练重新生成，且含本机绝对路径） ----------
 # 例：args.yaml 内的 save_dir 会记录训练机器的绝对路径，不适合入库
@@ -54,10 +63,21 @@ yolo_CCDUAV_training/
 # Data-<时间戳>.csv/.png、coordinates_data.csv、coordinate_plot.png 等
 result/
 
+# ---------- 验证运行输出（Train/eval.py 生成） ----------
+# 曲线图、混淆矩阵、验证帧预览图，重新运行 eval.py 即可复现
+runs/
+
+# ---------- 相机 SDK 自带示例（主程序不引用） ----------
+# BasicDemo / PyUICBasicDemo 互相引用，仅用于调试相机
+# 注意：CamOperation_class.py 虽也是 SDK 文件，但 CCD_Track.py 依赖它，必须保留
+Detect/Camera/BasicDemo.py
+Detect/Camera/PyUICBasicDemo.py
+Detect/Camera/PyUICBasicDemo.ui
+
 # 说明：以下内容会被提交（体积小且为工程必需）
 #   Detect/          识别定位主程序与依赖（含相机 SDK 驱动）
 #   Train/           训练与数据集制作脚本
 #   Markdown/        全部文档与配图
+#   Paper_Detect/YOLO_UAV_DETECTION.md  论文成稿（data/figures 本地生成，不入库）
 #   CCD_Images/      人工标注成果（jpg + labelme json，约 1 MB）
-#   runs/            eval.py 的验证输出，被 Markdown/README_TRAIN.md 引用
 #   .vscode/settings.json

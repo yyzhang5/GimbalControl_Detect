@@ -5,5 +5,7 @@
     "Detect/Camera",
     "Detect/Communication",
     "Detect/Predict"
-  ]
+  ],
+  // 统一使用工程内的虚拟环境（.venv），保证 Pylance 与终端解释器一致
+  "python.defaultInterpreterPath": "${workspaceFolder}\\.venv\\Scripts\\python.exe"
 }

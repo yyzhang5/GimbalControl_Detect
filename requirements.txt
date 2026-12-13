@@ -1,0 +1,16 @@
+# 识别定位运行时依赖（Detect/UAV_Detect.py、Detect/Led_Detect.py）
+# 版本为 2026-12-13 在本项目 .venv（Python 3.12.3）中实测通过的组合
+# 安装：.venv\Scripts\python.exe -m pip install -r requirements.txt
+opencv-python==5.1.0.95
+numpy==2.5.5
+onnxruntime==1.32.0
+matplotlib==3.11.2
+pyserial==3.5
+PyQt5==5.15.11
+
+# 训练/导出/评估额外需要（体积较大，按需取消注释）
+# ultralytics
+# torch
+# torchvision
+# scikit-learn
+# onnx
